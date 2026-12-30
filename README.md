@@ -1,7 +1,8 @@
 # AI Factory Designer
 
 1. In Steam: Factorio > Properties > Launch options, enter exactly:
-   `cmd /c "%APPDATA%\Factorio\mods\factorio_ai_designer\launch.cmd" %command%`
+   `"C:\Users\YOUR_NAME\AppData\Roaming\Factorio\mods\factorio_ai_designer\launch.cmd" %command%`
+   (with your Windows user name; the quotes matter).
    This starts the sidecar with the game and stops it (freeing GPU memory) when you quit.
 2. Ollama must be running. The sidecar has no window; its messages are in `%TEMP%\ai_designer_sidecar.log`
    ("Ready." means the model is loaded).
