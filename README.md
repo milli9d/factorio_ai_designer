@@ -1,0 +1,21 @@
+# AI Factory Designer
+
+1. In Steam: Factorio > Properties > Launch options, enter exactly:
+   `cmd /c "%APPDATA%\Factorio\mods\factorio_ai_designer\launch.cmd" %command%`
+   This starts the sidecar with the game and stops it (freeing GPU memory) when you quit.
+2. Ollama must be running. The sidecar has no window; its messages are in `%TEMP%\ai_designer_sidecar.log`
+   ("Ready." means the model is loaded).
+   To run it by hand instead: `py -3 sidecar\main.py` and launch the game with `--enable-lua-udp=25100`.
+3. In game press Ctrl+Shift+A, type a request and click **Send**. **Stop** halts your character.
+
+**Area:** draw one with **Select area** (max 64 x 64). Without one, the 64 x 64 tiles around you are used.
+
+**Result**
+- *My character does it*: walks, gathers, crafts, builds, fills, collects and clears with your own items.
+- *Ghosts only*: places ghosts and nothing else.
+- *Blueprint in my hand*: a new blueprint item, or a copy of the selected area.
+
+**Context:** the area, your inventory and unlocked recipes are always sent. Tick the boxes to add
+whole-factory totals, or the blueprint you are holding.
+
+Buildings are only removed inside an area you selected yourself.
