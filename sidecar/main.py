@@ -17,8 +17,13 @@ KNOWLEDGE_DIR = pathlib.Path(__file__).resolve().parent.parent / "knowledge"
 MAX_KNOWLEDGE_CHARS = 16000
 
 SYSTEM_PROMPT = """You control a Factorio 2.x player's character and design factories.
-Turn the request into a SHORT list of bulk actions, in the order they should happen. Reply with JSON only:
-{"actions": [...]}. Do only what was asked.
+You are also a helpful companion: answer questions about the game and the player's factory from the State.
+Reply with JSON only: {"say": "...", "actions": [...]}.
+"say" is your message to the player: one to three short plain sentences. Answer the question, or say what you are
+about to do. Give numbers from the State, never invent them, and say so when the State does not contain the answer.
+"actions" is a SHORT list of bulk actions in the order they should happen. For a question, greeting or remark it is
+an EMPTY list []. Act only when the player asks for something to be done, and do only what was asked.
+In the conversation, "Result" lines report what really happened to your earlier actions.
 
 Actions:
 {"do":"gather","item":"iron-ore","count":50}  mine ore, coal or stone by hand; "wood" cuts trees
@@ -59,12 +64,14 @@ Coordinates are tiles from the area's top-left corner, x east, y south. x,y is a
 An inserter's direction is the side it PICKS UP from.
 
 Example, six gear assemblers in two rows:
-{"actions":[{"do":"line","name":"assembling-machine-1","recipe":"iron-gear-wheel","count":6,"ny":2,"x":0,"y":0}]}"""
+{"say":"Six gear assemblers in two rows. Put iron plates on the top belts.","actions":[{"do":"line","name":"assembling-machine-1","recipe":"iron-gear-wheel","count":6,"ny":2,"x":0,"y":0}]}
+Example question, "how many gears do I have?":
+{"say":"You are carrying 40 gears.","actions":[]}"""
 
 BLUEPRINT_RULES = """
-The result becomes a BLUEPRINT, not a construction job. Use only "chain", "line" and "build" actions, starting near 0,0,
+If the player asks for a design, the result becomes a BLUEPRINT, not a construction job. Use only "chain", "line" and "build" actions, starting near 0,0,
 and ignore existing buildings and inventory. To copy what already stands in the area, reply with
-{"actions":[{"do":"capture"}]} instead. To change held_blueprint, output the complete new design."""
+the single action {"do":"capture"} instead. To change held_blueprint, output the complete new design."""
 
 NUMBER, INTEGER = {"type": "number"}, {"type": "integer"}
 
@@ -92,7 +99,7 @@ def answer_schema(state):
     furnaces = [n for n in known if n.endswith("furnace")] or ["stone-furnace"]
     smelted = ["iron-plate", "copper-plate", "steel-plate", "stone-brick"]
     position = {"x": NUMBER, "y": NUMBER}
-    return {"type": "object", "required": ["actions"], "properties": {"actions": {
+    return {"type": "object", "required": ["say", "actions"], "properties": {"say": {"type": "string", "maxLength": 500}, "actions": {
         "type": "array", "maxItems": 60, "items": {"anyOf": [
             action("gather", {"item": {"enum": raw}, "count": INTEGER}),
             action("craft", {"item": item, "count": INTEGER}),
@@ -174,6 +181,15 @@ def relevant_recipes(recipes, prompt):
     return found
 
 
+def with_rates(recipe):
+    """Replaces the mod's @a/@f marker by what one machine makes per minute."""
+    match = re.search(r"-> ([\d.]+) .*, ([\d.]+)s @([af])$", recipe)
+    if not match:
+        return recipe
+    machine, speed = {"a": ("assembling-machine-1", 0.5), "f": ("stone-furnace", 1)}[match[3]]
+    return f"{recipe[:-3]}; one {machine} makes {float(match[1]) * speed / float(match[2]) * 60:g} per minute"
+
+
 def ask_model(model, request):
     knowledge = read_knowledge()
     prompt = translate_nicknames(request.get("prompt", ""), knowledge)
@@ -181,11 +197,15 @@ def ask_model(model, request):
     schema = answer_schema(state)
     recipes = state.pop("recipes", None) or {}
     state["recipe_names"] = sorted(recipes)
-    state["recipe_details"] = relevant_recipes(recipes, prompt)
+    speakers = {"user": "Player", "assistant": "You", "result": "Result"}
+    history = [f"{speakers.get(m['role'], 'Result')}: {m['text']}" for m in request.get("history") or []]
+    said = translate_nicknames("\n".join([*(h for h in history if h.startswith("Player")), prompt]), knowledge)
+    state["recipe_details"] = {n: with_rates(r) for n, r in relevant_recipes(recipes, said).items()}
+    conversation = "Conversation so far:\n" + "\n".join(history) + "\n\n" if history else ""
     body = {
         **model_options(model),
         "system": f"{SYSTEM_PROMPT}\n\n{knowledge}",
-        "prompt": f"State: {json.dumps(state, separators=(',', ':'))}\n\nRequest: {prompt}{BLUEPRINT_RULES if request.get('blueprint') else ''}",
+        "prompt": f"State: {json.dumps(state, separators=(',', ':'))}\n\n{conversation}Player: {prompt}{BLUEPRINT_RULES if request.get('blueprint') else ''}",
         "format": schema,
         "think": False,
         "stream": False,
@@ -199,7 +219,8 @@ def ask_model(model, request):
         result = call_ollama(body)
     print(f"  load {result.get('load_duration', 0) / 1e9:.1f}s, prompt {result.get('prompt_eval_duration', 0) / 1e9:.1f}s, "
           f"answer {result.get('eval_count')} tokens in {result.get('eval_duration', 0) / 1e9:.1f}s", flush=True)
-    return tidy(json.loads(result["response"])["actions"], prompt)
+    answer = json.loads(result["response"])
+    return answer["say"], tidy(answer["actions"], said)
 
 
 def game_running():
@@ -257,7 +278,8 @@ def main():
             request = json.loads(packet)
             reply["id"] = request["id"]
             print(f"Request {reply['id']}: {request.get('prompt')}", flush=True)
-            reply["actions"] = mock_actions() if args.mock else ask_model(args.model, request)
+            reply["say"], reply["actions"] = ("Mock reply.", mock_actions()) if args.mock else ask_model(args.model, request)
+            print(f"  {reply['say']}", flush=True)
             print(f"  {json.dumps(reply['actions'])}", flush=True)
         except Exception as error:
             reply["error"] = str(error)[:500]

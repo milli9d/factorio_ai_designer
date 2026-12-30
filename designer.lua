@@ -14,7 +14,10 @@ local DIRECTIONS = {
   west = defines.direction.west,
 }
 
--- For example "1 iron-plate + 3 copper-cable -> 1 electronic-circuit, 0.5s".
+local can_craft
+
+-- For example "1 iron-plate + 3 copper-cable -> 1 electronic-circuit, 0.5s @a".
+-- @a: made in assembling-machine-1, @f: in stone-furnace. The sidecar turns this into output per machine.
 local function describe_recipe(recipe)
   local function join(parts)
     local list = {}
@@ -24,6 +27,8 @@ local function describe_recipe(recipe)
     return table.concat(list, " + ")
   end
   return join(recipe.ingredients) .. " -> " .. join(recipe.products) .. ", " .. recipe.energy .. "s"
+    .. (can_craft(prototypes.entity["assembling-machine-1"], recipe) and " @a"
+      or can_craft(prototypes.entity["stone-furnace"], recipe) and " @f" or "")
 end
 
 function designer.snap(area)
@@ -127,7 +132,8 @@ local function machines_for(force, prototype, recipe_name, per_second)
   return math.ceil(per_second * recipe.energy / speed / per_craft - 0.0001)
 end
 
-local function can_craft(prototype, recipe)
+function can_craft(prototype, recipe)
+  if not prototype then return false end
   for _, ingredient in pairs(recipe.ingredients) do
     if ingredient.type == "fluid" then return false end
   end
@@ -374,7 +380,7 @@ function designer.describe_blueprint(blueprint)
   end
   local list = {}
   for i, entity in ipairs(entities) do
-    if i > 250 then break end
+    if i > 200 then break end
     table.insert(list, {
       name = entity.name,
       x = entity.position.x - left,
