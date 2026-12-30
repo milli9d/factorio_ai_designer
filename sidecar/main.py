@@ -1,6 +1,8 @@
 """Bridge between Factorio (UDP on localhost) and Ollama (HTTP). Standard library only."""
 import argparse
 import json
+import pathlib
+import re
 import socket
 import subprocess
 import sys
@@ -11,6 +13,8 @@ import urllib.request
 # Not "localhost": Windows tries IPv6 first and waits about 20 seconds before falling back.
 OLLAMA_URL = "http://127.0.0.1:11434/api/generate"
 MAX_REPLY_BYTES = 60000
+KNOWLEDGE_DIR = pathlib.Path(__file__).resolve().parent.parent / "knowledge"
+MAX_KNOWLEDGE_CHARS = 16000
 
 SYSTEM_PROMPT = """You control a Factorio 2.x player's character and design factories.
 Turn the request into a SHORT list of bulk actions, in the order they should happen. Reply with JSON only:
@@ -26,10 +30,19 @@ Actions:
 {"do":"line","name":"assembling-machine-1","recipe":"iron-gear-wheel","count":6,"x":0,"y":0}
    a complete production line of assemblers or furnaces INCLUDING its input belt, inserters, power poles and
    output belt; x,y is its top-left corner; optional "ny" splits the machines over that many rows.
-   Always give the recipe for assemblers. Several lines are stacked downward automatically.
+   When the player asks for a RATE, give "per_second" INSTEAD of "count" and the machines are calculated for you:
+   {"do":"line","name":"stone-furnace","recipe":"iron-plate","per_second":2.5,"x":0,"y":0}
+   (divide a per-minute rate by 60). Use "count" only when the player says how many machines.
+   Always give the recipe, for furnaces the plate they make. Several lines are stacked downward automatically.
    ALWAYS use this for assembler or furnace lines, and do not add belts, inserters or poles for it yourself.
    Not for anything else: labs, chests, drills, walls, turrets and so on use "build" with nx and ny, for example
    {"do":"build","name":"lab","x":1.5,"y":1.5,"nx":4,"ny":3} for 12 labs.
+{"do":"chain","recipe":"electronic-circuit","per_second":1,"x":0,"y":0}
+   the whole production of one product: a correctly sized line for it AND for every intermediate (plates, cable,
+   gears). Use exactly one chain, and nothing else, for a science pack or when the player mentions ratios, ingredients
+   or "from scratch". Otherwise use "line" for one product, or "build" to place things.
+   If the player gives a number of ASSEMBLERS, use "count" instead of "per_second":
+   {"do":"chain","recipe":"electronic-circuit","count":4,"x":0,"y":0}
 {"do":"construct"}  build ghosts that already exist in the area
 {"do":"fill","name":"stone-furnace","item":"coal","count":5}  put 5 coal in EVERY stone-furnace in the area
 {"do":"collect","name":"stone-furnace","item":"iron-plate"}  take output from every matching building
@@ -49,7 +62,7 @@ Example, six gear assemblers in two rows:
 {"actions":[{"do":"line","name":"assembling-machine-1","recipe":"iron-gear-wheel","count":6,"ny":2,"x":0,"y":0}]}"""
 
 BLUEPRINT_RULES = """
-The result becomes a BLUEPRINT, not a construction job. Use only "line" and "build" actions, starting near 0,0,
+The result becomes a BLUEPRINT, not a construction job. Use only "chain", "line" and "build" actions, starting near 0,0,
 and ignore existing buildings and inventory. To copy what already stands in the area, reply with
 {"actions":[{"do":"capture"}]} instead. To change held_blueprint, output the complete new design."""
 
@@ -77,6 +90,7 @@ def answer_schema(state):
 
     machines = [n for n in known if n.startswith("assembling-machine")] or ["assembling-machine-1"]
     furnaces = [n for n in known if n.endswith("furnace")] or ["stone-furnace"]
+    smelted = ["iron-plate", "copper-plate", "steel-plate", "stone-brick"]
     position = {"x": NUMBER, "y": NUMBER}
     return {"type": "object", "required": ["actions"], "properties": {"actions": {
         "type": "array", "maxItems": 60, "items": {"anyOf": [
@@ -84,8 +98,11 @@ def answer_schema(state):
             action("craft", {"item": item, "count": INTEGER}),
             action("build", {"name": name, **position},
                    {"nx": INTEGER, "ny": INTEGER, "step": NUMBER, "direction": direction, "recipe": recipe}),
-            action("line", {"name": one_of(machines), "recipe": recipe, "count": INTEGER, **position}, {"ny": INTEGER}),
-            action("line", {"name": one_of(furnaces), "count": INTEGER, **position}, {"ny": INTEGER}),
+            *(action("chain", {"recipe": recipe, amount: kind, **position})
+              for amount, kind in (("count", INTEGER), ("per_second", NUMBER))),
+            *(action("line", {"name": one_of(names), "recipe": made, amount: kind, **position}, {"ny": INTEGER})
+              for names, made in ((machines, recipe), (furnaces, one_of(smelted)))
+              for amount, kind in (("per_second", NUMBER), ("count", INTEGER))),
             action("construct", {}),
             action("fill", {"name": target, "item": item, "count": INTEGER}),
             action("collect", {"name": target, "item": item}),
@@ -111,12 +128,65 @@ def model_options(model):
         "num_ctx": 16384, "num_predict": 2000, "temperature": 0.2, "draft_num_predict": 0}}
 
 
+def read_knowledge():
+    """All of knowledge/*.md, read again for every request so edits apply at once."""
+    text = "\n\n".join(f.read_text(encoding="utf-8") for f in sorted(KNOWLEDGE_DIR.glob("*.md")))
+    if len(text) > MAX_KNOWLEDGE_CHARS:
+        print(f"  Knowledge files are too long; only the first {MAX_KNOWLEDGE_CHARS} characters are used", flush=True)
+    return text[:MAX_KNOWLEDGE_CHARS]
+
+
+def translate_nicknames(prompt, knowledge):
+    """Swaps nicknames from the knowledge files ("red science = ...") for internal names."""
+    names = {a.lower(): b for a, b in re.findall(r"^([\w -]+?) = ([\w-]+)[ \t]*$", knowledge, re.MULTILINE)}
+    if not names:
+        return prompt
+    longest_first = "|".join(re.escape(n) for n in sorted(names, key=len, reverse=True))
+    # Not inside internal names such as "transport-belt".
+    pattern = rf"(?<![\w-])({longest_first})s?(?![\w-])"
+    return re.sub(pattern, lambda m: names[m[1].lower()], prompt, flags=re.IGNORECASE)
+
+
+def tidy(actions, prompt):
+    """Drops exact duplicates, repeated chains, and chains for products the player never mentioned."""
+    text = prompt.lower().replace("-", " ")
+    asked = [a for a in actions if a["do"] != "chain" or a.get("recipe", "").replace("-", " ") in text]
+    actions = asked or actions
+    seen, kept = set(), []
+    for action in actions:
+        key = ("chain", action.get("recipe")) if action["do"] == "chain" else json.dumps(action, sort_keys=True)
+        if key not in seen:
+            seen.add(key)
+            kept.append(action)
+    return kept
+
+
+def relevant_recipes(recipes, prompt):
+    """The recipes the request mentions, and everything that goes into them."""
+    text = prompt.lower().replace("-", " ")
+    todo = [name for name in recipes if name.replace("-", " ") in text]
+    found = {}
+    while todo and len(found) < 60:
+        name = todo.pop(0)
+        if name in recipes and name not in found:
+            found[name] = recipes[name]
+            todo += re.findall(r"[\d.]+ ([\w-]+)", recipes[name].split(" -> ")[0])
+    return found
+
+
 def ask_model(model, request):
+    knowledge = read_knowledge()
+    prompt = translate_nicknames(request.get("prompt", ""), knowledge)
+    state = dict(request.get("state", {}))
+    schema = answer_schema(state)
+    recipes = state.pop("recipes", None) or {}
+    state["recipe_names"] = sorted(recipes)
+    state["recipe_details"] = relevant_recipes(recipes, prompt)
     body = {
         **model_options(model),
-        "system": SYSTEM_PROMPT,
-        "prompt": f"State: {json.dumps(request.get('state', {}), separators=(',', ':'))}\n\nRequest: {request.get('prompt', '')}{BLUEPRINT_RULES if request.get('blueprint') else ''}",
-        "format": answer_schema(request.get("state", {})),
+        "system": f"{SYSTEM_PROMPT}\n\n{knowledge}",
+        "prompt": f"State: {json.dumps(state, separators=(',', ':'))}\n\nRequest: {prompt}{BLUEPRINT_RULES if request.get('blueprint') else ''}",
+        "format": schema,
         "think": False,
         "stream": False,
     }
@@ -129,7 +199,7 @@ def ask_model(model, request):
         result = call_ollama(body)
     print(f"  load {result.get('load_duration', 0) / 1e9:.1f}s, prompt {result.get('prompt_eval_duration', 0) / 1e9:.1f}s, "
           f"answer {result.get('eval_count')} tokens in {result.get('eval_duration', 0) / 1e9:.1f}s", flush=True)
-    return json.loads(result["response"])["actions"]
+    return tidy(json.loads(result["response"])["actions"], prompt)
 
 
 def game_running():

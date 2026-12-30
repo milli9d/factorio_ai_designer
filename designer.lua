@@ -14,6 +14,18 @@ local DIRECTIONS = {
   west = defines.direction.west,
 }
 
+-- For example "1 iron-plate + 3 copper-cable -> 1 electronic-circuit, 0.5s".
+local function describe_recipe(recipe)
+  local function join(parts)
+    local list = {}
+    for _, part in pairs(parts) do
+      table.insert(list, (part.amount or ((part.amount_min or 1) + (part.amount_max or 1)) / 2) .. " " .. part.name)
+    end
+    return table.concat(list, " + ")
+  end
+  return join(recipe.ingredients) .. " -> " .. join(recipe.products) .. ", " .. recipe.energy .. "s"
+end
+
 function designer.snap(area)
   return {
     left_top = { x = math.floor(area.left_top.x), y = math.floor(area.left_top.y) },
@@ -69,8 +81,12 @@ function designer.describe(c, area, selected)
     end
   end
 
+  local recipes = 0
   for name, recipe in pairs(c.force.recipes) do
-    if recipe.enabled and not recipe.hidden and #state.recipes < 200 then table.insert(state.recipes, name) end
+    if recipe.enabled and not recipe.hidden and recipes < 400 then
+      recipes = recipes + 1
+      state.recipes[name] = describe_recipe(recipe)
+    end
   end
   return state
 end
@@ -99,19 +115,102 @@ local function place_ghost(c, area, action, prototype, x, y)
   return true
 end
 
+-- How many machines make per_second of the recipe's main product.
+local function machines_for(force, prototype, recipe_name, per_second)
+  local recipe = type(recipe_name) == "string" and force.recipes[recipe_name]
+  local speed = prototype.get_crafting_speed()
+  if not recipe or not speed or speed <= 0 then return 1 end
+  local per_craft = 1
+  for _, product in pairs(recipe.products) do
+    if product.name == recipe_name then per_craft = product.amount or 1 end
+  end
+  return math.ceil(per_second * recipe.energy / speed / per_craft - 0.0001)
+end
+
+local function can_craft(prototype, recipe)
+  for _, ingredient in pairs(recipe.ingredients) do
+    if ingredient.type == "fluid" then return false end
+  end
+  local categories = prototype.crafting_categories or {}
+  for _, category in pairs(recipe.categories) do
+    if categories[category] then return true end
+  end
+  return false
+end
+
+-- Turns a "chain" action into one line per intermediate product, raw materials first.
+-- Ore, fluids and anything not yet researched are left as inputs for the player to supply.
+local function expand_chain(action, force, lines)
+  local assembler = prototypes.entity[action.name or ""] or prototypes.entity["assembling-machine-1"]
+  local furnace = prototypes.entity["stone-furnace"]
+  local final = type(action.recipe) == "string" and force.recipes[action.recipe]
+  if not final then return end
+  local rate = tonumber(action.per_second)
+  if not rate then
+    local per_craft = 1
+    for _, product in pairs(final.products) do
+      if product.name == final.name then per_craft = product.amount or 1 end
+    end
+    rate = (tonumber(action.count) or 1) * assembler.get_crafting_speed() / final.energy * per_craft
+  end
+
+  local demand, depth, machine = {}, {}, {}
+  local function need(item, per_second, level)
+    local recipe = force.recipes[item]
+    if level > 12 or not recipe or not recipe.enabled then return end
+    local maker = can_craft(assembler, recipe) and assembler or can_craft(furnace, recipe) and furnace
+    if not maker then return end
+    local per_craft = 0
+    for _, product in pairs(recipe.products) do
+      if product.name == item then per_craft = per_craft + (product.amount or 1) end
+    end
+    if per_craft <= 0 then return end
+    demand[item] = (demand[item] or 0) + per_second
+    depth[item] = math.max(depth[item] or 0, level)
+    machine[item] = maker.name
+    for _, ingredient in pairs(recipe.ingredients) do
+      need(ingredient.name, per_second / per_craft * ingredient.amount, level + 1)
+    end
+  end
+  need(final.name, rate, 0)
+
+  local order = {}
+  for item in pairs(demand) do table.insert(order, item) end
+  table.sort(order, function(a, b)
+    if depth[a] ~= depth[b] then return depth[a] > depth[b] end
+    return a < b
+  end)
+  for _, item in ipairs(order) do
+    table.insert(lines, {
+      ["do"] = "line", name = machine[item], recipe = item, per_second = demand[item], x = action.x, y = action.y,
+    })
+  end
+end
+
 -- Turns a "line" action into plain build actions: input belt, inserters, machines, inserters,
 -- output belt, with power poles between the inserters. The model is unreliable at this geometry.
-local function expand_lines(actions)
+local function expand_lines(actions, force)
   local expanded = {}
   local next_free = 0 -- first row below the lines placed so far
+  local lines = {}
   for _, action in ipairs(actions) do
+    if type(action) == "table" and action["do"] == "chain" then
+      expand_chain(action, force, lines)
+    else
+      table.insert(lines, action)
+    end
+  end
+  for _, action in ipairs(lines) do
     local prototype = type(action) == "table" and action["do"] == "line"
       and type(action.name) == "string" and prototypes.entity[action.name]
     if prototype and prototype.tile_width >= 2 and prototype.tile_height >= 2 then
       local width, height = prototype.tile_width, prototype.tile_height
-      local count = math.min(math.max(math.floor(tonumber(action.count) or 1), 1), 100)
-      local rows = math.min(math.max(math.floor(tonumber(action.ny) or 1), 1), 20)
+      local per_second = tonumber(action.per_second)
+      local wanted = per_second and machines_for(force, prototype, action.recipe, per_second) or tonumber(action.count) or 1
+      local count = math.min(math.max(math.floor(wanted), 1), 100)
       local left = math.floor(tonumber(action.x) or 0)
+      local per_row = math.max(1, math.floor((designer.MAX_SIDE - 16 - left) / width))
+      local rows = math.min(math.max(math.floor(tonumber(action.ny) or 1), math.ceil(count / per_row)), 20)
       local top = math.max(math.floor(tonumber(action.y) or 0), next_free)
       next_free = top + math.min(rows, count) * (height + 5)
       local arm = math.floor((width - 1) / 2) + 0.5
@@ -206,7 +305,7 @@ end
 function designer.plan(c, area, actions, selected, ghosts_only)
   local result = { ghosts = 0, skipped = 0, tasks = {}, problems = {} }
   local constructing = false
-  for i, action in ipairs(expand_lines(actions)) do
+  for i, action in ipairs(expand_lines(actions, c.force)) do
     if i > 300 then break end
     if type(action) == "table" then
       if action["do"] == "build" then
@@ -318,7 +417,7 @@ function designer.write_blueprint(stack, c, area, actions, label)
   end
 
   local capture = false
-  for _, action in ipairs(expand_lines(actions)) do
+  for _, action in ipairs(expand_lines(actions, c.force)) do
     if type(action) == "table" then
       if action["do"] == "build" then
         build(action, result, place)

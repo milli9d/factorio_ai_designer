@@ -18,4 +18,10 @@
 **Context:** the area, your inventory and unlocked recipes are always sent. Tick the boxes to add
 whole-factory totals, or the blueprint you are holding.
 
+**Production chains:** ask for "45 red science per minute" or "green circuits from scratch, 4 assemblers" and
+the mod sizes every step from the recipe data. The lines are separate: connect them with belts, and supply the ore and coal.
+
+**Knowledge:** put facts, nicknames and your own preferences in `knowledge/*.md`. The AI reads them with
+every request, so edits apply immediately. Recipes come from the running game, including modded ones.
+
 Buildings are only removed inside an area you selected yourself.

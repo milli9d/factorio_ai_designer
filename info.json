@@ -1,6 +1,6 @@
 {
     "name": "factorio_ai_designer",
-    "version": "0.3.0",
+    "version": "0.4.0",
     "title": "AI Factory Designer",
     "author": "Milind Singh",
     "description": "Design factories using local LLMs via Ollama. Needs the bundled sidecar and the --enable-lua-udp launch option (see README.md).",
